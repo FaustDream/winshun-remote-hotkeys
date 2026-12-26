@@ -6,7 +6,7 @@
     "zh": "远程控制时暂停快捷键",
     "en": "Pause Hotkeys on Remote Control"
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": {
     "zh": "电脑被远程控制时暂停 Win顺 及其插件的快捷键，控制结束后自动恢复；系统自带快捷键不受影响。",
     "en": "Pause WinShun and plugin shortcuts while this PC is remotely controlled, then restore them. System shortcuts stay untouched."

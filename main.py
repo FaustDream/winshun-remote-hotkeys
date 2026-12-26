@@ -57,12 +57,15 @@ SELF_PROCESS_MARKERS = ("winshun", "pecofence", "python", "dsh")
 
 SM_REMOTESESSION = 0x1000
 WH_KEYBOARD_LL = 13
-WH_MOUSE_LL = 14
 HC_ACTION = 0
 LLKHF_INJECTED = 0x10
-LLMHF_INJECTED = 0x10
 TH32CS_SNAPPROCESS = 0x2
-INJECTED_IDLE_SEC = 4.0
+QS_ALLINPUT = 0x04FF
+INJECTED_HOLD_SEC = 10.0   # 无注入输入多久后恢复
+MIN_HOLD_SEC = 3.0         # 状态切换最小保持时间，防止反复暂停/恢复
+SCAN_INTERVAL_SEC = 2.0    # 进程快照间隔
+GUARD_INTERVAL_SEC = 2.0   # 暂停期间校验 INI 间隔
+TARGETS_CACHE_SEC = 30.0   # 插件清单与快捷键目标缓存时长
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -72,13 +75,6 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
     _fields_ = [
         ("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD),
         ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t),
-    ]
-
-
-class MOUSEHOOKSTRUCTEX(ctypes.Structure):
-    _fields_ = [
-        ("pt", wt.POINT), ("hwnd", wt.HWND), ("wHitTestCode", wt.UINT),
-        ("dwExtraInfo", ctypes.c_size_t), ("mouseData", wt.DWORD),
     ]
 
 
@@ -103,6 +99,8 @@ kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
 kernel32.GetModuleHandleW.restype = wt.HMODULE
 user32.PeekMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT]
 user32.PeekMessageW.restype = wt.BOOL
+user32.MsgWaitForMultipleObjects.argtypes = [wt.DWORD, ctypes.c_void_p, wt.BOOL, wt.DWORD, wt.DWORD]
+user32.MsgWaitForMultipleObjects.restype = wt.DWORD
 user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
 user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
@@ -129,11 +127,10 @@ def log(text):
 
 # ---- 远程控制检测 -------------------------------------------------------------
 
-_state_lock = threading.Lock()
 _sync_lock = threading.Lock()
 _last_injected = 0.0
 _stop = threading.Event()
-_hooks = []
+_procs_cache = []
 _callbacks = []  # 防止回调被 GC
 _plugin = None
 _active = False
@@ -143,31 +140,21 @@ _target_count = 0
 _plugin_count = 0
 _last_guard = 0.0
 _last_status = 0.0
-
-
-def touch_injected():
-    global _last_injected
-    with _state_lock:
-        _last_injected = time.monotonic()
+_last_switch = 0.0
+_targets_cache = None
+_targets_ts = 0.0
+_plugins_cache = []
 
 
 def _kbd_proc(n_code, w_param, l_param):
+    global _last_injected
+    # 回调运行在系统输入线程上，保持极短：不取锁、不调用其他函数、不做 I/O。
+    # 只装键盘钩子，不装鼠标钩子，鼠标移动不受任何影响。
     if n_code == HC_ACTION:
         try:
             info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-            if info.dwExtraInfo & LLKHF_INJECTED:
-                touch_injected()
-        except Exception:
-            pass
-    return user32.CallNextHookEx(None, n_code, w_param, l_param)
-
-
-def _mouse_proc(n_code, w_param, l_param):
-    if n_code == HC_ACTION:
-        try:
-            info = ctypes.cast(l_param, ctypes.POINTER(MOUSEHOOKSTRUCTEX)).contents
-            if info.dwExtraInfo & LLMHF_INJECTED:
-                touch_injected()
+            if info.flags & LLKHF_INJECTED:
+                _last_injected = time.monotonic()
         except Exception:
             pass
     return user32.CallNextHookEx(None, n_code, w_param, l_param)
@@ -197,12 +184,13 @@ def detect():
     session = bool(user32.GetSystemMetrics(SM_REMOTESESSION))
     if session:
         sources.append("Windows 远程桌面 / 远程协助")
-    procs = remote_processes()
+        return True, sources
+    procs = _procs_cache
     if procs:
         sources.append("远控进程：" + ", ".join(procs[:4]))
-    injected = (time.monotonic() - _last_injected) < INJECTED_IDLE_SEC
-    if procs and injected:
-        sources.append("检测到注入键鼠输入")
+        injected = (time.monotonic() - _last_injected) < INJECTED_HOLD_SEC
+        if procs and injected:
+            sources.append("检测到注入键盘输入")
     active = session or (bool(procs) and injected)
     return active, sources
 
@@ -321,8 +309,13 @@ def discover_plugins():
     return found, hotkey_settings
 
 
-def collect_targets():
-    """返回当前需要暂停的全部快捷键项 [(section, key, blank_value)] 与插件清单。"""
+def collect_targets(refresh=False):
+    """返回当前需要暂停的全部快捷键项 [(section, key, blank_value)] 与插件清单。
+    结果缓存 TARGETS_CACHE_SEC，避免暂停期间每秒反复扫描插件目录。"""
+    global _targets_cache, _targets_ts, _plugins_cache, _target_count, _plugin_count
+    now = time.monotonic()
+    if not refresh and _targets_cache is not None and now - _targets_ts < TARGETS_CACHE_SEC:
+        return _targets_cache, _plugins_cache
     sections, _ = parse_ini(read_ini())
     plugins, hotkey_settings = discover_plugins()
     targets = list(STATIC_TARGETS)
@@ -338,16 +331,18 @@ def collect_targets():
                     targets.append((sec, key, ""))
                 elif key.startswith("Setting.") and key[len("Setting."):] in hotkey_settings.get(pid, ()):
                     targets.append((sec, key, ""))
+    _targets_cache = targets
+    _plugins_cache = plugins
+    _targets_ts = now
+    _target_count = len(targets)
+    _plugin_count = len(plugins)
     return targets, plugins
 
 
 def suspend(guard_only=False):
     """暂停 Win顺 与插件快捷键。guard_only 时只补清被回写的键，不动备份。"""
-    global _target_count, _plugin_count
     try:
-        targets, plugins = collect_targets()
-        _target_count = len(targets)
-        _plugin_count = len(plugins)
+        targets, plugins = collect_targets(refresh=not guard_only)
         content = read_ini()
         sections, _ = parse_ini(content)
         bp = backup_path()
@@ -405,7 +400,7 @@ def send_status(text, tone="idle", actions=None):
 
 
 def sync_state(force=False):
-    global _active, _sources, _last_guard, _last_status
+    global _active, _sources, _last_guard, _last_status, _last_switch
     with _sync_lock:
         auto = True if _plugin is None else bool(_plugin.settings.get("autoPause", True))
         active, sources = detect()
@@ -416,11 +411,14 @@ def sync_state(force=False):
             active = False
             sources = []
         now = time.monotonic()
-        if active != _active or force:
+        if active != _active:
+            if not force and now - _last_switch < MIN_HOLD_SEC:
+                return _active, _sources
+            _last_switch = now
             _active = active
             _sources = sources
             if active:
-                suspend()
+                suspend(guard_only=False)
                 send_status("远程控制中，已暂停 Win顺 与插件快捷键（%d 项）" % _target_count, "warn",
                             [{"id": "resume", "title": "立即恢复"}])
             else:
@@ -429,39 +427,64 @@ def sync_state(force=False):
                             [{"id": "pause", "title": "立即暂停"}])
             _last_status = now
             _last_guard = now
-        elif active and now - _last_guard >= 1.0:
+        elif force:
+            _last_switch = now
+            _active = active
+            _sources = sources
+            if active:
+                suspend(guard_only=False)
+                send_status("远程控制中，已暂停 Win顺 与插件快捷键（%d 项）" % _target_count, "warn",
+                            [{"id": "resume", "title": "立即恢复"}])
+            else:
+                resume()
+                send_status("快捷键已恢复（%d 个插件已扫描）" % _plugin_count, "ok",
+                            [{"id": "pause", "title": "立即暂停"}])
+            _last_status = now
+            _last_guard = now
+        elif active and now - _last_guard >= GUARD_INTERVAL_SEC:
             _last_guard = now
             _sources = sources
-            if suspend(guard_only=True) and now - _last_status >= 1.0:
+            if suspend(guard_only=True) and now - _last_status >= GUARD_INTERVAL_SEC:
                 send_status("远程控制中，已暂停快捷键（%d 项）" % _target_count, "warn")
                 _last_status = now
         return active, sources
 
 
 def watcher_loop():
-    global _hooks, _callbacks
+    global _procs_cache, _callbacks
     mod = kernel32.GetModuleHandleW(None)
     cb_kbd = HOOKPROC(_kbd_proc)
-    cb_mouse = HOOKPROC(_mouse_proc)
-    _callbacks = [cb_kbd, cb_mouse]
-    hk = user32.SetWindowsHookExW(WH_KEYBOARD_LL, cb_kbd, mod, 0)
-    hm = user32.SetWindowsHookExW(WH_MOUSE_LL, cb_mouse, mod, 0)
-    _hooks = [h for h in (hk, hm) if h]
-    if not _hooks:
-        log("low-level hooks unavailable, relying on RDP and process detection")
+    _callbacks = [cb_kbd]
+    kbd_hook = 0
     try:
-        sync_state(force=True)
         while not _stop.is_set():
+            # 等待消息或 2 秒超时：无忙等，平时不装任何钩子、不枚举进程。
+            user32.MsgWaitForMultipleObjects(0, None, 0, int(SCAN_INTERVAL_SEC * 1000), QS_ALLINPUT)
             msg = wt.MSG()
             while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
+            if _stop.is_set():
+                break
+            session = bool(user32.GetSystemMetrics(SM_REMOTESESSION))
+            auto = True if _plugin is None else bool(_plugin.settings.get("autoPause", True))
+            if session:
+                _procs_cache = []
+            else:
+                _procs_cache = remote_processes()
+            # 仅当已知远控进程存在且自动暂停开启时才装键盘钩子，离开后立即卸载。
+            need_hook = bool(_procs_cache) and auto
+            if need_hook and not kbd_hook:
+                kbd_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, cb_kbd, mod, 0)
+                log("keyboard hook %s" % ("installed" if kbd_hook else "unavailable"))
+            elif not need_hook and kbd_hook:
+                user32.UnhookWindowsHookEx(kbd_hook)
+                kbd_hook = 0
+                log("keyboard hook removed")
             sync_state()
-            _stop.wait(0.05)
     finally:
-        for h in _hooks:
-            user32.UnhookWindowsHookEx(h)
-        _hooks = []
+        if kbd_hook:
+            user32.UnhookWindowsHookEx(kbd_hook)
         _callbacks = []
         if _active and (_manual or not detect()[0]):
             resume()
@@ -470,8 +493,10 @@ def watcher_loop():
 # ---- Win顺 协议回调 -----------------------------------------------------------
 
 def on_initialized(plugin):
-    global _plugin, _active, _manual
+    global _plugin, _active, _manual, _procs_cache
     _plugin = plugin
+    if not user32.GetSystemMetrics(SM_REMOTESESSION):
+        _procs_cache = remote_processes()
     # 上次进程非正常退出时若仍留有备份，且当前并不在远程控制中，先恢复用户的快捷键。
     # 若仍在远程控制中则保留备份，马上由 watcher 继续保持暂停，避免短暂放行。
     if os.path.isfile(backup_path()) and not detect()[0]:

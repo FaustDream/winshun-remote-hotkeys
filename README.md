@@ -11,7 +11,8 @@
 ## 检测方式
 
 - Windows 远程桌面 / 远程协助：`GetSystemMetrics(SM_REMOTESESSION)`，整个远程会话期间保持暂停。
-- 第三方桌面远控：ToDesk、向日葵 / Sunlogin、AweSun、AnyDesk、TeamViewer、RustDesk、AnyViewer、Parsec、Sunshine、Moonlight、UU 远程、Splashtop、ScreenConnect、Zoho Assist、Supremo、DWService、AeroAdmin、Getscreen、Ammyy、Radmin、Remote Utilities、LogMeIn、GoToMyPC、Jump Desktop、Chrome Remote Desktop、VNC、NoMachine、`mstsc` / QuickAssist / `msra` 等进程名匹配；同时用低层键鼠钩子识别带 `LLKHF_INJECTED` / `LLMHF_INJECTED` 标志的注入输入。已知远控进程存在且最近 4 秒内有注入输入时暂停，之后自动恢复。
+- 第三方桌面远控：ToDesk、向日葵 / Sunlogin、AweSun、AnyDesk、TeamViewer、RustDesk、AnyViewer、Parsec、Sunshine、Moonlight、UU 远程、Splashtop、ScreenConnect、Zoho Assist、Supremo、DWService、AeroAdmin、Getscreen、Ammyy、Radmin、Remote Utilities、LogMeIn、GoToMyPC、Jump Desktop、Chrome Remote Desktop、VNC、NoMachine、`mstsc` / QuickAssist / `msra` 等进程名匹配；仅在已知远控进程存在时按需安装极简键盘钩子，识别带 `LLKHF_INJECTED` 标志的注入键盘输入。已知远控进程存在且最近 10 秒内有注入输入时暂停，之后自动恢复。
+- 性能设计：不安装鼠标低层钩子，鼠标移动完全不受影响；Windows 远程桌面会话直接由 `SM_REMOTESESSION` 判定，不需要任何钩子；进程快照每 2 秒一次，暂停期间每 2 秒校验一次配置，状态切换有 3 秒防抖，避免反复暂停/恢复。
 - 不注册、不拦截任何系统热键；只写入 Win顺 自己的配置文件，由 Win顺 在 400 毫秒内热重载并注销/重注册快捷键。
 
 ## 暂停/恢复范围
