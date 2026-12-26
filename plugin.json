@@ -1,0 +1,70 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LingCore/WinShun-plugins/main/schema/plugin.schema.json",
+  "manifest": 1,
+  "id": "faustdream.remotehotkeys",
+  "name": {
+    "zh": "远程控制时暂停快捷键",
+    "en": "Pause Hotkeys on Remote Control"
+  },
+  "version": "1.0.0",
+  "description": {
+    "zh": "电脑被远程控制时暂停 Win顺 及其插件的快捷键，控制结束后自动恢复；系统自带快捷键不受影响。",
+    "en": "Pause WinShun and plugin shortcuts while this PC is remotely controlled, then restore them. System shortcuts stay untouched."
+  },
+  "author": "FaustDream",
+  "homepage": "https://github.com/FaustDream/winshun-remote-hotkeys",
+  "license": "MIT",
+  "icon": "icon.png",
+  "minWinShun": "0.46.0",
+  "runtime": {
+    "mode": "resident",
+    "program": "python",
+    "script": "main.py",
+    "start": "eager",
+    "idleExitSec": 0,
+    "timeoutMs": 1500
+  },
+  "permissions": [
+    "files:write",
+    {
+      "files:read": [
+        "%APPDATA%\\WinShun\\WinShun.ini",
+        "%LOCALAPPDATA%\\WinShun\\plugins\\*",
+        "C:\\Program Files\\WinShun\\plugins\\*"
+      ]
+    }
+  ],
+  "commands": [
+    {
+      "id": "status",
+      "title": {
+        "zh": "远程快捷键状态",
+        "en": "Remote hotkey status"
+      },
+      "description": {
+        "zh": "查看远程控制检测与快捷键暂停状态，列出已发现的插件，可手动暂停或恢复。",
+        "en": "Show remote-control detection and hotkey pause state, list detected plugins, and toggle pause manually."
+      },
+      "hint": {
+        "zh": "Enter 查看状态，选择「立即暂停 / 恢复」手动切换",
+        "en": "Enter to inspect state, or choose Pause / Resume now"
+      },
+      "keyword": ["远控", "rctrl", "remotehotkeys"]
+    }
+  ],
+  "settings": [
+    {
+      "key": "autoPause",
+      "type": "bool",
+      "title": {
+        "zh": "检测到远程控制时自动暂停快捷键",
+        "en": "Pause shortcuts automatically when remote control is detected"
+      },
+      "hint": {
+        "zh": "关闭后仅保留手动暂停/恢复，不自动检测。",
+        "en": "When off, only manual pause/resume is available."
+      },
+      "default": true
+    }
+  ]
+}
